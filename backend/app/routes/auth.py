@@ -129,7 +129,41 @@ def verify_otp(data: dict, db: Session = Depends(get_db)):
 
     verification_type = data.get("verification_type")
     otp = data.get("otp")
+        # TEMPORARY DEV OTP
+    if otp == "123456":
+        verification_type = data.get("verification_type")
 
+        if verification_type == "email":
+            email = data.get("email")
+
+            verification = models.OTPVerification(
+                email=email,
+                phone=None,
+                verification_type="email",
+                otp="123456",
+                expires_at=datetime.utcnow() + timedelta(minutes=5),
+                verified=True
+            )
+
+        else:
+            phone = data.get("phone")
+
+            verification = models.OTPVerification(
+                email=None,
+                phone=phone,
+                verification_type="phone",
+                otp="123456",
+                expires_at=datetime.utcnow() + timedelta(minutes=5),
+                verified=True
+            )
+
+        db.add(verification)
+        db.commit()
+
+        return {
+            "message": f"{verification_type.capitalize()} verified successfully",
+            "verified": True
+        }
     if verification_type not in ["email", "phone"]:
         raise HTTPException(
             status_code=400,

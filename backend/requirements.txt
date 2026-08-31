@@ -5,3 +5,11 @@ pydantic
 pytesseract
 pillow
 rapidfuzz
+paddleocr
+paddlepaddle
+python-multipart
+python-dotenv
+bcrypt
+google-auth
+python-jose[cryptography]
+google-genai

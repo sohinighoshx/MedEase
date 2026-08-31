@@ -20,17 +20,19 @@ gemini_client = genai.Client(
     api_key=os.getenv("GEMINI_API_KEY")
 )
 import re
-import pytesseract
-from PIL import Image
-import io
+
+
 from rapidfuzz import process, fuzz
 
 import base64
 
 
 from datetime import datetime, timedelta, date
+from paddleocr import PaddleOCR
 
-
+paddle_ocr = PaddleOCR(
+    lang="en"
+)
 
 router = APIRouter(prefix="/customer", tags=["Customer"])
 
@@ -510,38 +512,60 @@ async def scan_prescription(
         )
 
     # ============================================================
-    # 2. OCR
+    # 2. OCR — PADDLEOCR
     # ============================================================
 
     try:
-        image = Image.open(io.BytesIO(contents)).convert("L")
+        # Save uploaded image temporarily
+        temp_path = f"/tmp/prescription_{user['user_id']}.png"
 
-        # Improve image
-        from PIL import ImageEnhance, ImageFilter
+        with open(temp_path, "wb") as f:
+            f.write(contents)
 
-        image = ImageEnhance.Contrast(image).enhance(2.0)
-        image = image.filter(ImageFilter.SHARPEN)
+        # Run PaddleOCR
+        result = paddle_ocr.predict(temp_path)
 
-        # Upscale
-        image = image.resize(
-            (image.width * 3, image.height * 3),
-            Image.Resampling.LANCZOS
-        )
+        lines = []
 
-        # IMPORTANT:
-        # Do NOT whitelist characters here.
-        # Prescription OCR can contain useful characters
-        # that the whitelist removes.
-        raw_text = pytesseract.image_to_string(
-            image,
-            config="--oem 3 --psm 6",
-            lang="eng"
-        )
+        for page in result:
+            data = page.json
 
-    except pytesseract.TesseractNotFoundError:
+            if isinstance(data, str):
+                data = json.loads(data)
+
+            res = data.get("res", data)
+
+            texts = res.get("rec_texts", [])
+            scores = res.get("rec_scores", [])
+
+            for text, score in zip(texts, scores):
+                if text and float(score) >= 0.40:
+                    lines.append(text.strip())
+
+        raw_text = "\n".join(lines)
+
+        print("\n" + "=" * 60)
+        print("PADDLE OCR RESULT")
+        print("=" * 60)
+        print(raw_text)
+        print("=" * 60 + "\n")
+
+        for line in lines:
+
+            print(" ->", repr(line))
+
+        # Remove temporary file
+        try:
+            os.remove(temp_path)
+        except Exception:
+            pass
+
+    except Exception as e:
+        print(f"PaddleOCR error: {str(e)}")
+
         raise HTTPException(
             status_code=500,
-            detail="Tesseract OCR is not installed."
+            detail=f"Prescription OCR failed: {str(e)}"
         )
 
     except Exception as e:
@@ -680,13 +704,83 @@ async def scan_prescription(
         re.IGNORECASE
     )
     # ============================================================
-    # 8. FIND MEDICINES
+    # 8. FIND MEDICINES FROM PRESCRIPTION
     # ============================================================
 
     detected = []
     seen_ids = set()
+    seen_names = set()
 
-    # Words that clearly indicate the OCR line is NOT a medicine
+    # ------------------------------------------------------------
+    # Extract medicine lines specifically from the INSCRIPTION
+    # section of the prescription.
+    # ------------------------------------------------------------
+
+    medicine_lines = []
+
+    inside_inscription = False
+
+    for line in lines:
+        raw_line = str(line).strip()
+        normalized = raw_line.lower()
+
+        if "inscription" in normalized:
+            inside_inscription = True
+            continue
+
+        if "subscription" in normalized:
+            inside_inscription = False
+            continue
+
+        if inside_inscription and raw_line:
+            medicine_lines.append(raw_line)
+
+    medicine_lines = [
+        line for line in medicine_lines
+        if not re.fullmatch(
+            r"\s*\d+(?:\.\d+)?\s*(?:mg|me|ml|mcg|g|iu|%)\s*",
+            str(line).lower()
+        )
+    ]
+    print("\nMEDICINE CANDIDATES:")
+    for line in medicine_lines:
+        print(" ->", repr(line))
+
+
+    # Fallback if OCR failed to detect section headings
+    if not medicine_lines:
+        medicine_lines = [
+            line for line in lines
+            if len(normalize(line)) >= 5
+        ]
+
+
+    print("\nMEDICINE CANDIDATES:")
+    for line in medicine_lines:
+        print(" ->", repr(line))
+
+
+    # ------------------------------------------------------------
+    # Remove dosage-only lines
+    # ------------------------------------------------------------
+
+    def is_dosage_only(text):
+        text = text.strip().lower()
+
+        # OCR sometimes reads "mg" as "me"
+        text = text.replace(" ", "")
+
+        return bool(
+            re.fullmatch(
+                r"\d+(?:\.\d+)?(?:mg|me|ml|mcg|g|iu|%)",
+                text
+            )
+        )
+
+    # ------------------------------------------------------------
+    # Remove obvious non-medicine lines
+    # ------------------------------------------------------------
+
     ignore_words = {
         "prescription",
         "medical facility",
@@ -699,32 +793,56 @@ async def scan_prescription(
         "rank",
         "degree",
         "edition",
-        "lot no",
-        "serial",
-        "number",
-        "superscription",
-        "inscription",
-        "subscription",
-        "signa",
+        "lot",
+        "filled",
+        "manufacturer",
+        "mfgr",
         "mfr",
         "mfg",
-        "manufacturer"
     }
 
-    for line in lines:
+
+    # ------------------------------------------------------------
+    # Match OCR medicine against inventory
+    # ------------------------------------------------------------
+
+    for line in medicine_lines:
+        medicine_id = None
+        best_medicine = None
+        best_score = 0
+        best_type = None
 
         normalized_line = normalize(line)
-
+        if is_dosage_only(normalized_line):
+            continue
         if not normalized_line:
             continue
 
-        # Ignore obvious non-medicine prescription text
+        if len(normalized_line) < 4:
+            continue
+
+        if is_dosage_only(normalized_line):
+            continue
+
         if any(word in normalized_line for word in ignore_words):
+            continue
+
+        letters = sum(c.isalpha() for c in normalized_line)
+        digits = sum(c.isdigit() for c in normalized_line)
+
+        if letters < 3:
+            continue
+
+        if digits > letters * 2:
             continue
 
         best_medicine = None
         best_score = 0
         best_type = None
+
+        # --------------------------------------------------------
+        # Compare against inventory
+        # --------------------------------------------------------
 
         for entry in search_entries:
 
@@ -747,7 +865,6 @@ async def scan_prescription(
 
             score = max(scores)
 
-            # Do not allow weak brand/composition matches
             if entry["type"] == "composition":
                 score *= 0.95
 
@@ -760,131 +877,169 @@ async def scan_prescription(
                 best_type = entry["type"]
 
         print(
-            f"OCR candidate: {line!r} "
-            f"=> {best_medicine.name if best_medicine else 'NONE'} "
-            f"| score={best_score:.1f} "
-            f"| type={best_type}"
+            f"OCR medicine: {line!r} "
+            f"=> {best_medicine.name if best_medicine else 'NOT IN INVENTORY'} "
+            f"| score={best_score:.1f}"
         )
-
-        # STRICT MATCHING
-        if not best_medicine:
-            continue
-
-        if best_score < 30:
-            continue
-
-        medicine_id = best_medicine.medicine_id
-
-        if medicine_id in seen_ids:
-            continue
-
-        seen_ids.add(medicine_id)
-
+        print("   MATCH CANDIDATE:", best_medicine.name if best_medicine else None)
+        print("   MATCH SCORE:", best_score)
         # ========================================================
-        # 9. DOSAGE
+        # FOUND IN INVENTORY
         # ========================================================
 
-        dosage_match = dosage_pattern.search(line)
+        if best_medicine and best_score >=85:
+            medicine_id = best_medicine.medicine_id
+           
 
-        dosage = (
-            dosage_match.group(0)
-            if dosage_match
-            else ""
-        )
+            if medicine_id in seen_ids:
+                continue
 
-        # ========================================================
-        # 10. FREQUENCY
-        # ========================================================
+            seen_ids.add(medicine_id)
 
-        frequency_match = frequency_pattern.search(line)
+            stock_quantity = best_medicine.stock_quantity or 0
 
-        frequency = (
-            frequency_match.group(0)
-            if frequency_match
-            else ""
-        )
-
-        # ========================================================
-        # 11. STOCK
-        # ========================================================
-
-        stock_quantity = best_medicine.stock_quantity or 0
-
-        if stock_quantity <= 0:
-            stock_status = "out-of-stock"
-
-        elif stock_quantity < 10:
-            stock_status = "low-stock"
-
-        else:
-            stock_status = "in-stock"
-
-        # ========================================================
-        # 12. EXPIRY
-        # ========================================================
-
-        expiry_status = "unknown"
-
-        if best_medicine.expiry_date:
-
-            today = date.today()
-
-            if best_medicine.expiry_date < today:
-                expiry_status = "expired"
-
-            elif (
-                best_medicine.expiry_date - today
-            ).days <= 30:
-                expiry_status = "expiring-soon"
-
+            if stock_quantity <= 0:
+                stock_status = "out-of-stock"
+            elif stock_quantity < 10:
+                stock_status = "low-stock"
             else:
-                expiry_status = "valid"
+                stock_status = "in-stock"
+
+            # Dosage
+            dosage_match = dosage_pattern.search(line)
+
+            dosage = (
+                dosage_match.group(0)
+                if dosage_match
+                else ""
+            )
+
+            # Frequency
+            frequency_match = frequency_pattern.search(line)
+
+            frequency = (
+                frequency_match.group(0)
+                if frequency_match
+                else ""
+            )
+
+            # Expiry
+            expiry_status = "unknown"
+
+            if best_medicine.expiry_date:
+
+                today = date.today()
+
+                if best_medicine.expiry_date < today:
+                    expiry_status = "expired"
+
+                elif (
+                    best_medicine.expiry_date - today
+                ).days <= 30:
+                    expiry_status = "expiring-soon"
+
+                else:
+                    expiry_status = "valid"
+
+            detected.append({
+
+                "name": best_medicine.name,
+
+                "composition": (
+                    best_medicine.composition or ""
+                ),
+
+                "brand": (
+                    best_medicine.brand or ""
+                ),
+
+                "dosage": dosage,
+
+                "frequency": frequency,
+
+                "stockStatus": stock_status,
+
+                "stockQuantity": stock_quantity,
+
+                "price": (
+                    float(best_medicine.price)
+                    if best_medicine.price is not None
+                    else None
+                ),
+
+                "expiryDate": (
+                    best_medicine.expiry_date.isoformat()
+                    if best_medicine.expiry_date
+                    else None
+                ),
+
+                "expiryStatus": expiry_status,
+
+                "medicineId": medicine_id,
+
+                "matchConfidence": round(
+                    best_score,
+                    2
+                ),
+
+                "canRequest": stock_quantity <= 0
+            })
+
+            continue
 
         # ========================================================
-        # 13. RESULT
+        # NOT FOUND IN INVENTORY
         # ========================================================
+
+        # Clean OCR medicine name
+        medicine_name = line.strip()
+
+        # Remove obvious dosage from displayed name
+        medicine_name = dosage_pattern.sub("", medicine_name).strip()
+
+        normalized_name = normalize(medicine_name)
+
+        if not normalized_name:
+            continue
+
+        if normalized_name in seen_names:
+            continue
+
+        seen_names.add(normalized_name)
 
         detected.append({
 
-            "name": best_medicine.name,
+            "name": medicine_name,
 
-            "composition": (
-                best_medicine.composition or ""
-            ),
+            "composition": "",
 
-            "brand": (
-                best_medicine.brand or ""
-            ),
+            "brand": "",
 
-            "dosage": dosage,
+            "dosage": "",
 
-            "frequency": frequency,
+            "frequency": "",
 
-            "stockStatus": stock_status,
+            "stockStatus": "out-of-stock",
 
-            "stockQuantity": stock_quantity,
+            "stockQuantity": 0,
 
-            "price": (
-                float(best_medicine.price)
-                if best_medicine.price is not None
-                else None
-            ),
+            "price": None,
 
-            "expiryDate": (
-                best_medicine.expiry_date.isoformat()
-                if best_medicine.expiry_date
-                else None
-            ),
+            "expiryDate": None,
 
-            "expiryStatus": expiry_status,
+            "expiryStatus": "unknown",
 
-            "medicineId": medicine_id,
+            "medicineId": None,
 
             "matchConfidence": round(
                 best_score,
                 2
-            )
+            ),
+
+            "canRequest": True
         })
+
+       
 
     # ============================================================
     # 14. SUMMARY

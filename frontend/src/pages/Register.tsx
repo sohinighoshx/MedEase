@@ -407,7 +407,7 @@ const Register = () => {
       if (!otp || otp.length !== 6) {
         throw new Error('Please enter a valid 6-digit OTP');
       }
-
+      
       const payload = type === 'email'
         ? {
             email: form.email,
